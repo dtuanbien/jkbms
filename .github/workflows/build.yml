@@ -1,50 +1,48 @@
 name: Build ESP32 Firmware (.bin)
 
 on:
-  push:
-    branches: [ "main", "master" ]
   workflow_dispatch:
+  push:
+    branches: [ "main" ]
 
 jobs:
-  build-esp32:
+  build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Arduino CLI
+      - name: Install arduino-cli
         run: |
           curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
           arduino-cli version
 
-      - name: Configure Arduino CLI for ESP32
+      - name: Configure ESP32 core
         run: |
           arduino-cli config init
-          arduino-cli config set network.connection_timeout 300s
-          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
           arduino-cli core update-index
           for i in 1 2 3; do
-            arduino-cli core install esp32:esp32@3.0.7 && break || sleep 10
+            echo "Installing esp32:esp32@3.1.1 (attempt $i)..."
+            if arduino-cli core install esp32:esp32@3.1.1; then
+              break
+            fi
+            sleep 5
           done
 
-      - name: Compile sketch and export .bin
+      - name: Compile sketch to .bin
         run: |
-          arduino-cli compile \
-            --fqbn esp32:esp32:esp32 \
-            --export-binaries \
-            --output-dir ./build_out \
-            ./jkbms/jkbms.ino
-
-      - name: Collect .bin files
-        run: |
-          mkdir -p ./firmware_bin
-          find ./build_out -type f -name "*.bin" -exec cp {} ./firmware_bin/ \;
-          ls -lh ./firmware_bin/
+          mkdir -p build_out
+          INO_FILE=$(find . -maxdepth 4 -name "*.ino" | head -n 1)
+          echo "Found sketch: $INO_FILE"
+          test -n "$INO_FILE"
+          BASE_NAME=$(basename "$INO_FILE" .ino)
+          mkdir -p "/tmp/$BASE_NAME"
+          cp "$INO_FILE" "/tmp/$BASE_NAME/$BASE_NAME.ino"
+          arduino-cli compile --fqbn esp32:esp32:esp32 --output-dir ./build_out "/tmp/$BASE_NAME/$BASE_NAME.ino"
 
       - name: Upload .bin artifact
         uses: actions/upload-artifact@v4
         with:
-          name: esp32-senergy-jk-firmware-bin
-          path: ./firmware_bin/*.bin
-          if-no-files-found: error
+          name: esp32-firmware-bin
+          path: ./build_out/*.bin

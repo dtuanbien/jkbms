@@ -30,18 +30,4 @@ jobs:
           arduino-cli compile \
             --fqbn esp32:esp32:esp32 \
             --export-binaries \
-            --output-dir ./build_out \
-            ./senergy_jk_bms.ino
-
-      - name: Collect .bin files
-        run: |
-          mkdir -p ./firmware_bin
-          find ./build_out -type f -name "*.bin" -exec cp {} ./firmware_bin/ \;
-          ls -lh ./firmware_bin/
-
-      - name: Upload .bin artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: esp32-senergy-jk-firmware-bin
-          path: ./firmware_bin/*.bin
-          if-no-files-found: error
+            

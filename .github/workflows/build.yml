@@ -1,18 +1,47 @@
-name: Build ESPHome Firmware
-on: [push, workflow_dispatch]
+name: Build ESP32 Firmware (.bin)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
 jobs:
-  build:
+  build-esp32:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v1
         with:
-          python-version: '3.11'
-      - name: Install ESPHome and Build
+          version: latest
+
+      - name: Configure Arduino CLI for ESP32
         run: |
-          pip install esphome
-          esphome compile jkbms.yaml
-      - uses: actions/upload-artifact@v4
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Compile sketch and export .bin
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32 \
+            --export-binaries \
+            --output-dir ./build_out \
+            ./senergy_jk_bms.ino
+
+      - name: Collect .bin files
+        run: |
+          mkdir -p ./firmware_bin
+          find ./build_out -type f -name "*.bin" -exec cp {} ./firmware_bin/ \;
+          ls -lh ./firmware_bin/
+
+      - name: Upload .bin artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: firmware-bin
-          path: .esphome/build/*/.pioenvs/*/firmware.factory.bin
+          name: esp32-senergy-jk-firmware-bin
+          path: ./firmware_bin/*.bin
+          if-no-files-found: error

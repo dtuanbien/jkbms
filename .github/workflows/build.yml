@@ -21,13 +21,30 @@ jobs:
       - name: Configure Arduino CLI for ESP32
         run: |
           arduino-cli config init
+          arduino-cli config set network.connection_timeout 300s
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
+          for i in 1 2 3; do
+            arduino-cli core install esp32:esp32@3.0.7 && break || sleep 10
+          done
 
       - name: Compile sketch and export .bin
         run: |
           arduino-cli compile \
             --fqbn esp32:esp32:esp32 \
             --export-binaries \
-            
+            --output-dir ./build_out \
+            ./jkbms/jkbms.ino
+
+      - name: Collect .bin files
+        run: |
+          mkdir -p ./firmware_bin
+          find ./build_out -type f -name "*.bin" -exec cp {} ./firmware_bin/ \;
+          ls -lh ./firmware_bin/
+
+      - name: Upload .bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-senergy-jk-firmware-bin
+          path: ./firmware_bin/*.bin
+          if-no-files-found: error

@@ -5,7 +5,7 @@
 
 // ================= CẤU HÌNH WIFI & AP DỰ PHÒNG =================
 const char* WIFI_SSID = "TUAN BIEN";
-const char* WIFI_PASS = "76767676";
+const char* WIFI_PASS = "76767686";
 
 const char* AP_SSID   = "ESP32-SENERGY-AP";
 const char* AP_PASS   = "12345678";
@@ -330,7 +330,7 @@ void applyScheduledDischarge() {
   }
 }
 
-// ================= GIAO DIỆN WEB =================
+// ================= GIAO DIỆN WEB ĐẦY ĐỦ =================
 String buildHtmlPage() {
   struct tm timeinfo;
   char timeStr[16] = "--:--:--";

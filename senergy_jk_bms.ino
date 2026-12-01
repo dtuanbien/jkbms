@@ -3,25 +3,26 @@
 #include <time.h>
 #include "driver/twai.h"
 
-// ================= CẤU HÌNH WIFI & NTP =================
+// ================= CẤU HÌNH WIFI & AP DỰ PHÒNG =================
 const char* WIFI_SSID = "TUAN BIEN";
 const char* WIFI_PASS = "76767686";
+
+const char* AP_SSID   = "ESP32-SENERGY-AP";
+const char* AP_PASS   = "12345678";
+
 const char* NTP_SERVER = "vn.pool.ntp.org";
 const long  GMT_OFFSET_SEC = 7 * 3600;
 const int   DAYLIGHT_OFFSET_SEC = 0;
 
 // ================= CẤU HÌNH CHÂN GIAO TIẾP =================
-// CAN Bus (SN65HVD230 -> Senergy 500kbps)
 #define CAN_TX_PIN GPIO_NUM_21
 #define CAN_RX_PIN GPIO_NUM_22
 
-// RS485 Senergy Inverter (Serial2)
 #define INV_RX_PIN 16
 #define INV_TX_PIN 17
 #define INV_BAUD   9600
 #define INV_SLAVE_ID 1
 
-// JK BMS GPS Port UART (Serial1) - KHÔNG nối VCC lên ESP32
 #define BMS_RX_PIN 25
 #define BMS_TX_PIN 26
 #define BMS_BAUD   115200
@@ -111,28 +112,27 @@ uint8_t jkChecksum(const uint8_t* data, int len) {
 
 // ================= GỬI LỆNH ĐỌC TRẠNG THÁI JK BMS =================
 void requestJkBmsStatus() {
-  // Khung đọc thông tin thiết bị/trạng thái phổ biến của JK BMS (0x4E 0x57 ...)
   uint8_t req[21];
   req[0] = 0x4E;
   req[1] = 0x57;
   req[2] = 0x00;
-  req[3] = 0x13; // Độ dài khung từ sau byte độ dài đến hết checksum
+  req[3] = 0x13;
   req[4] = 0x00;
   req[5] = 0x00;
   req[6] = 0x00;
   req[7] = 0x00;
-  req[8] = 0x06; // Đọc dữ liệu trạng thái
-  req[9] = 0x03; // Nguồn dữ liệu
+  req[8] = 0x06;
+  req[9] = 0x03;
   req[10] = 0x00;
   req[11] = 0x00;
   req[12] = 0x00;
   req[13] = 0x00;
   req[14] = 0x00;
   req[15] = 0x00;
-  req[16] = 0x68; // Thông tin trạng thái
+  req[16] = 0x68;
   req[17] = 0x00;
   req[18] = 0x00;
-  req[19] = 0x01; // Mã lệnh
+  req[19] = 0x01;
   req[20] = jkChecksum(req, 20);
 
   BmsSerial.write(req, sizeof(req));
@@ -142,12 +142,10 @@ void requestJkBmsStatus() {
 void parseJkBmsFrame(const uint8_t* frame, int len) {
   if (len < 20 || frame[0] != 0x4E || frame[1] != 0x57) return;
 
-  // Kiểm tra tổng byte nếu đủ độ dài khung
   uint16_t frameLen = ((uint16_t)frame[2] << 8) | frame[3];
   int totalExpected = (int)frameLen + 4;
   if (totalExpected > len || totalExpected < 20) return;
 
-  // Quét các bản ghi ID phổ biến trong payload JK BMS (bắt đầu từ sau header 11 byte)
   int idx = 11;
   float minCell = 99.0f;
   float maxCell = 0.0f;
@@ -156,22 +154,18 @@ void parseJkBmsFrame(const uint8_t* frame, int len) {
   while (idx + 2 < totalExpected - 1) {
     uint8_t id = frame[idx];
     if (id == 0x79 && idx + 2 < totalExpected - 1) {
-      // Tổng điện áp pack (0.01V)
       uint16_t rawV = ((uint16_t)frame[idx + 1] << 8) | frame[idx + 2];
       bmsVoltageV = rawV * 0.01f;
       idx += 3;
     } else if (id == 0x80 && idx + 2 < totalExpected - 1) {
-      // Dòng điện pack (0.01A, bit cao nhất là dấu)
       uint16_t rawI = ((uint16_t)frame[idx + 1] << 8) | frame[idx + 2];
       int16_t signedI = (rawI & 0x8000) ? -(int16_t)(rawI & 0x7FFF) : (int16_t)rawI;
       bmsCurrentA = signedI * 0.01f;
       idx += 3;
     } else if (id == 0x85 && idx + 1 < totalExpected - 1) {
-      // SOC (%)
       bmsSocPct = constrain((int)frame[idx + 1], 0, 100);
       idx += 2;
     } else if (id == 0x01 && idx + 3 < totalExpected - 1) {
-      // Điện áp từng cell (mỗi cell 3 byte: cell_id, v_high, v_low đơn vị mV)
       int cellCnt = frame[idx + 1];
       int p = idx + 2;
       for (int c = 0; c < cellCnt && p + 2 < totalExpected - 1; c++) {
@@ -259,10 +253,6 @@ void sendCanBmsTelemetry() {
   msg.data[1] = (vRaw >> 8) & 0xFF;
   msg.data[2] = iRaw & 0xFF;
   msg.data[3] = (iRaw >> 8) & 0xFF;
-  msg.data[4] = 0;
-  msg.data[5] = 0;
-  msg.data[6] = 0;
-  msg.data[7] = 0;
   if (twai_transmit(&msg, pdMS_TO_TICKS(20)) == ESP_OK) canTxCount++;
 
   memset(&msg, 0, sizeof(msg));
@@ -272,7 +262,6 @@ void sendCanBmsTelemetry() {
   msg.data[0] = socRaw & 0xFF;
   msg.data[1] = (socRaw >> 8) & 0xFF;
   msg.data[2] = 100;
-  msg.data[3] = 0;
   if (twai_transmit(&msg, pdMS_TO_TICKS(20)) == ESP_OK) canTxCount++;
 }
 
@@ -342,6 +331,11 @@ String buildHtmlPage() {
     snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
   }
 
+  String staStatus = (WiFi.status() == WL_CONNECTED)
+    ? ("STA: " + WiFi.localIP().toString())
+    : "STA: Chưa nối router";
+  String apStatus = "AP: " + String(AP_SSID) + " (" + WiFi.softAPIP().toString() + ")";
+
   String html = R"rawliteral(
 <!DOCTYPE html>
 <html lang="vi">
@@ -366,8 +360,9 @@ button{background:#0284c7;color:#fff;font-weight:bold;border:none;margin-top:12p
 </head>
 <body>
 <div class="card">
-  <h2>SENERGY 4kW + JK BMS 8S (GPS UART)</h2>
-  <div>Giờ NTP: <b id="ntpTime">)rawliteral" + String(timeStr) + R"rawliteral(</b> | IP: <b>)rawliteral" + WiFi.localIP().toString() + R"rawliteral(</b></div>
+  <h2>SENERGY 4kW + JK BMS 8S</h2>
+  <div>Giờ NTP: <b>)rawliteral" + String(timeStr) + R"rawliteral(</b></div>
+  <div style="margin-top:4px"><b>)rawliteral" + staStatus + "</b> | <b>" + apStatus + R"rawliteral(</b></div>
   <div style="margin-top:6px">Trạng thái GPS BMS: <b class=")rawliteral" + String(bmsOnline ? "ok" : "err") + R"rawliteral(">)rawliteral" + String(bmsOnline ? "Đang nhận dữ liệu" : "Chưa có khung tin") + R"rawliteral(</b> (Khung: )rawliteral" + String(bmsFrameCount) + R"rawliteral()</div>
 </div>
 
@@ -450,10 +445,13 @@ void setup() {
 
   initCanBus();
 
-  WiFi.mode(WIFI_STA);
+  // Chạy đồng thời cả STA (nối router TUAN BIEN) và AP dự phòng (ESP32-SENERGY-AP)
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASS);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+
   unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000UL) {
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000UL) {
     delay(250);
   }
 

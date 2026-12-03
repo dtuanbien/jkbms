@@ -28,12 +28,16 @@ const int   DAYLIGHT_OFFSET_SEC = 0;
 #define INV_TX_PIN 17
 #define INV_BAUD   9600
 #define INV_SLAVE_ID 1
+#define INV_REG_SET_EXPORT_W 0x0100 // Đổi đúng thanh ghi nếu Senergy của bạn dùng địa chỉ khác
 
 #define BMS_RX_PIN 25
 #define BMS_TX_PIN 26
 #define BMS_BAUD   115200
 
-// UUID phổ biến trên JK BMS BLE (có thể đổi nếu BMS của bạn dùng UUID khác)
+// Địa chỉ MAC BLE JK BMS của bạn
+static const char* JK_BMS_MAC = "c8:47:8c:10:79:7a";
+
+// UUID phổ biến trên JK BMS BLE
 static BLEUUID JK_SERVICE_UUID("0000ffe0-0000-1000-8000-00805f9b34fb");
 static BLEUUID JK_NOTIFY_UUID("0000ffe1-0000-1000-8000-00805f9b34fb");
 
@@ -49,21 +53,24 @@ float invBatVoltageV = 0.0;
 float invBatCurrentA = 0.0;
 int   invSocPct = 0;
 
-int   gridTiePowerW = 1500;
-int   maxExportPowerW = 1000;
+int   gridTiePowerW = 1000;
+int   maxExportPowerW = 1500;
+int   activeDischargePowerW = 1000;
 float chargeVoltageV = 28.4;
 float maxChargeCurrentA = 60.0;
-float dischargeCutoffV = 24.0;
+float dischargeCutoffV = 23.2; // ~2.90V/cell x 8S
 
+// Lịch xả 1: 18:00 - 21:30, xả 1500W
 bool  sched1Enabled = true;
 int   sched1StartMin = 18 * 60;
-int   sched1EndMin   = 22 * 60;
-int   sched1PowerW   = 1200;
+int   sched1EndMin   = 21 * 60 + 30;
+int   sched1PowerW   = 1500;
 
-bool  sched2Enabled = false;
-int   sched2StartMin = 6 * 60;
-int   sched2EndMin   = 8 * 60;
-int   sched2PowerW   = 800;
+// Lịch xả 2: 21:30 - 23:30, xả 900W
+bool  sched2Enabled = true;
+int   sched2StartMin = 21 * 60 + 30;
+int   sched2EndMin   = 23 * 60 + 30;
+int   sched2PowerW   = 900;
 
 bool  canReady = false;
 unsigned long canTxCount = 0;
@@ -71,10 +78,10 @@ unsigned long modbusOkCount = 0;
 unsigned long modbusErrCount = 0;
 
 // ================= THỐNG KÊ THU / PHÁT / ĐẨY THEO NGÀY (kWh) =================
-float dailyThuKwh = 0.0f;   // PV + Dòng sạc vào pin
-float dailyPhatKwh = 0.0f;  // Công suất phát / xuất lưới
-float dailyDayKwh = 0.0f;   // Công suất đẩy / xả từ pin
-int   currentDayKey = -1;   // YYYYMMDD
+float dailyThuKwh = 0.0f;
+float dailyPhatKwh = 0.0f;
+float dailyDayKwh = 0.0f;
+int   currentDayKey = -1;
 unsigned long lastEnergyTickMs = 0;
 unsigned long lastPrefsSaveMs = 0;
 
@@ -199,7 +206,7 @@ void updateDailyEnergy() {
   saveDailyStats(false);
 }
 
-// ================= PHÂN TÍCH KHUNG DỮ LIỆU JK BMS (DÙNG CHUNG UART & BLE) =================
+// ================= PHÂN TÍCH KHUNG DỮ LIỆU JK BMS =================
 void parseJkBmsFrame(const uint8_t* frame, int len, const char* srcLabel) {
   if (len < 20 || frame[0] != 0x4E || frame[1] != 0x57) return;
 
@@ -302,7 +309,7 @@ void pollJkBmsSerial() {
   }
 }
 
-// ================= HỖ TRỢ ĐỌC JK BMS QUA BLE (KHI ĐỂ SÁT NHAU) =================
+// ================= HỖ TRỢ ĐỌC JK BMS QUA BLE (ĐÃ GÁN MAC) =================
 static void bleNotifyCallback(BLERemoteCharacteristic*, uint8_t* pData, size_t length, bool) {
   if (pData && length >= 20) {
     parseJkBmsFrame(pData, (int)length, "BLE");
@@ -311,13 +318,20 @@ static void bleNotifyCallback(BLERemoteCharacteristic*, uint8_t* pData, size_t l
 
 class JkBleScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) {
+    String addr = advertisedDevice.getAddress().toString().c_str();
+    addr.toLowerCase();
+    String targetMac = String(JK_BMS_MAC);
+    targetMac.toLowerCase();
+
     String devName = advertisedDevice.getName().c_str();
     String upper = devName;
     upper.toUpperCase();
+
+    bool matchMac = (addr == targetMac);
     bool matchService = advertisedDevice.haveServiceUUID() && advertisedDevice.isAdvertisingService(JK_SERVICE_UUID);
     bool matchName = upper.indexOf("JK") >= 0 || upper.indexOf("BMS") >= 0;
 
-    if (matchService || matchName) {
+    if (matchMac || matchService || matchName) {
       BLEDevice::getScan()->stop();
       bleTargetDevice = new BLEAdvertisedDevice(advertisedDevice);
       bleDoConnect = true;
@@ -405,6 +419,27 @@ void sendCanBmsTelemetry() {
 }
 
 // ================= MODBUS RTU BIẾN TẦN =================
+void writeInverterPowerW(int watts) {
+  uint16_t val = (uint16_t)constrain(watts, 0, 4000);
+  uint8_t frame[8] = {
+    INV_SLAVE_ID,
+    0x06,
+    (uint8_t)((INV_REG_SET_EXPORT_W >> 8) & 0xFF),
+    (uint8_t)(INV_REG_SET_EXPORT_W & 0xFF),
+    (uint8_t)((val >> 8) & 0xFF),
+    (uint8_t)(val & 0xFF),
+    0x00,
+    0x00
+  };
+  uint16_t crc = modbusCRC(frame, 6);
+  frame[6] = crc & 0xFF;
+  frame[7] = (crc >> 8) & 0xFF;
+
+  while (Serial2.available()) Serial2.read();
+  Serial2.write(frame, sizeof(frame));
+  Serial2.flush();
+}
+
 void pollInverterModbus() {
   uint8_t frame[8] = {INV_SLAVE_ID, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00};
   uint16_t crc = modbusCRC(frame, 6);
@@ -446,20 +481,33 @@ void pollInverterModbus() {
 
 // ================= LỊCH XẢ TỰ ĐỘNG THEO NTP =================
 void applyScheduledDischarge() {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 10)) return;
-  int nowMin = timeinfo.tm_hour * 60 + timeinfo.tm_min;
+  int targetW = gridTiePowerW;
 
-  auto inWindow = [&](int startM, int endM) -> bool {
-    if (startM == endM) return false;
-    if (startM < endM) return (nowMin >= startM && nowMin < endM);
-    return (nowMin >= startM || nowMin < endM);
-  };
+  // Bảo vệ khi áp pin 8S chạm hoặc thấp hơn ngưỡng ngắt xả cài đặt
+  if (invBatVoltageV > 10.0f && invBatVoltageV <= dischargeCutoffV) {
+    targetW = 0;
+  } else {
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 10)) {
+      int nowMin = timeinfo.tm_hour * 60 + timeinfo.tm_min;
 
-  if (sched1Enabled && inWindow(sched1StartMin, sched1EndMin)) {
-    gridTiePowerW = sched1PowerW;
-  } else if (sched2Enabled && inWindow(sched2StartMin, sched2EndMin)) {
-    gridTiePowerW = sched2PowerW;
+      auto inWindow = [&](int startM, int endM) -> bool {
+        if (startM == endM) return false;
+        if (startM < endM) return (nowMin >= startM && nowMin < endM);
+        return (nowMin >= startM || nowMin < endM);
+      };
+
+      if (sched1Enabled && inWindow(sched1StartMin, sched1EndMin)) {
+        targetW = sched1PowerW;
+      } else if (sched2Enabled && inWindow(sched2StartMin, sched2EndMin)) {
+        targetW = sched2PowerW;
+      }
+    }
+  }
+
+  if (targetW != activeDischargePowerW) {
+    activeDischargePowerW = targetW;
+    writeInverterPowerW(activeDischargePowerW);
   }
 }
 
@@ -652,7 +700,7 @@ input:focus{outline:none;border-color:var(--accent)}
     <div class="hero-top">
       <div>
         <h1 class="title">SENERGY 4kW &bull; JK BMS 8S</h1>
-        <div class="sub">Hệ thống giám sát &amp; điều khiển năng lượng mặt trời</div>
+        <div class="sub">Mức xả đang áp dụng: <b>)rawliteral" + String(activeDischargePowerW) + R"rawliteral( W</b> &bull; MAC: <b>C8:47:8C:10:79:7A</b></div>
       </div>
       <div class="clock">)rawliteral" + String(timeStr) + R"rawliteral(</div>
     </div>
@@ -735,7 +783,7 @@ input:focus{outline:none;border-color:var(--accent)}
     <div class="sec-title"><span>Thông số Sạc / Xả &amp; Lịch Xả</span><span>NTP</span></div>
     <div class="grid-2">
       <div class="field">
-        <label>Công suất hòa lưới (W)</label>
+        <label>Mức xả mặc định ngoài lịch (W)</label>
         <input type="number" name="gridTie" value=")rawliteral" + String(gridTiePowerW) + R"rawliteral(">
       </div>
       <div class="field">
@@ -759,7 +807,7 @@ input:focus{outline:none;border-color:var(--accent)}
     <div class="sched-box">
       <div class="chk-row">
         <input type="checkbox" id="s1En" name="s1En" )rawliteral" + String(sched1Enabled ? "checked" : "") + R"rawliteral(>
-        <label for="s1En">Lịch xả tự động 1</label>
+        <label for="s1En">Lịch xả 1 (Giờ cao điểm / tối đầu)</label>
       </div>
       <div class="grid-2">
         <div><label>Bắt đầu</label><input type="time" name="s1Start" value=")rawliteral" + formatMinutes(sched1StartMin) + R"rawliteral("></div>
@@ -771,7 +819,7 @@ input:focus{outline:none;border-color:var(--accent)}
     <div class="sched-box">
       <div class="chk-row">
         <input type="checkbox" id="s2En" name="s2En" )rawliteral" + String(sched2Enabled ? "checked" : "") + R"rawliteral(>
-        <label for="s2En">Lịch xả tự động 2</label>
+        <label for="s2En">Lịch xả 2 (Tối muộn dự phòng)</label>
       </div>
       <div class="grid-2">
         <div><label>Bắt đầu</label><input type="time" name="s2Start" value=")rawliteral" + formatMinutes(sched2StartMin) + R"rawliteral("></div>
@@ -820,6 +868,7 @@ void handleSave() {
   if (server.hasArg("s2End")) sched2EndMin = parseTimeToMinutes(server.arg("s2End"));
   if (server.hasArg("s2Pwr")) sched2PowerW = server.arg("s2Pwr").toInt();
 
+  activeDischargePowerW = -1;
   server.sendHeader("Location", "/");
   server.send(303);
 }

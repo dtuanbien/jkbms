@@ -30,7 +30,6 @@ const int   DAYLIGHT_OFFSET_SEC = 0;
 #define BMS_TX_PIN 26
 #define BMS_BAUD   115200
 
-// Tham chiếu thiết bị JK BMS 8S: JK_B1A8S10P (MAC C8:47:8C:10:79:7A)
 WebServer server(80);
 HardwareSerial BmsSerial(1);
 Preferences prefs;
@@ -401,34 +400,57 @@ void applyScheduledDischarge() {
   }
 }
 
-// ================= GIAO DIỆN WEB =================
-String buildHtmlPage() {
+// ================= JSON REAL-TIME CHO GIAO DIỆN WEB =================
+String buildStatusJson() {
   struct tm timeinfo;
   char timeStr[16] = "--:--:--";
-  if (getLocalTime(&timeinfo, 10)) {
+  if (getLocalTime(&timeinfo, 5)) {
     snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
   }
 
   bool staOk = (WiFi.status() == WL_CONNECTED);
-  String staBadge = staOk
-    ? ("<span class='pill pill-ok'>STA: " + WiFi.localIP().toString() + "</span>")
-    : "<span class='pill pill-warn'>STA: Chưa nối router</span>";
-  String apBadge = "<span class='pill pill-info'>AP: " + WiFi.softAPIP().toString() + "</span>";
-  String bmsBadge = bmsOnline
-    ? "<span class='pill pill-ok'>BMS UART OK</span>"
-    : "<span class='pill pill-err'>BMS Offline</span>";
-
-  int socShown = constrain(invSocPct, 0, 100);
   String cellDiffStr = (bmsOnline && bmsCellMaxV >= bmsCellMinV && bmsCellMinV > 1.0f)
     ? (String((bmsCellMaxV - bmsCellMinV) * 1000.0f, 0) + " mV")
     : "-- mV";
+  String cellRangeStr = bmsOnline
+    ? (String(bmsCellMinV, 3) + "V - " + String(bmsCellMaxV, 3) + "V")
+    : "--V - --V";
 
+  String json = "{";
+  json += "\"clock\":\"" + String(timeStr) + "\",";
+  json += "\"staOk\":" + String(staOk ? "true" : "false") + ",";
+  json += "\"staIp\":\"" + (staOk ? WiFi.localIP().toString() : String("Chưa nối router")) + "\",";
+  json += "\"apIp\":\"" + WiFi.softAPIP().toString() + "\",";
+  json += "\"bmsOnline\":" + String(bmsOnline ? "true" : "false") + ",";
+  json += "\"bmsFrames\":" + String(bmsFrameCount) + ",";
+  json += "\"activeW\":" + String(activeDischargePowerW) + ",";
+  json += "\"thu\":" + String(dailyThuKwh, 2) + ",";
+  json += "\"phat\":" + String(dailyPhatKwh, 2) + ",";
+  json += "\"day\":" + String(dailyDayKwh, 2) + ",";
+  json += "\"pv\":" + String((int)invPvPowerW) + ",";
+  json += "\"grid\":" + String((int)invGridPowerW) + ",";
+  json += "\"load\":" + String((int)invLoadPowerW) + ",";
+  json += "\"batV\":" + String(invBatVoltageV, 2) + ",";
+  json += "\"batA\":" + String(invBatCurrentA, 1) + ",";
+  json += "\"soc\":" + String(constrain(invSocPct, 0, 100)) + ",";
+  json += "\"cells\":\"" + cellRangeStr + "\",";
+  json += "\"diff\":\"" + cellDiffStr + "\",";
+  json += "\"canTx\":" + String(canTxCount) + ",";
+  json += "\"mbOk\":" + String(modbusOkCount) + ",";
+  json += "\"mbErr\":" + String(modbusErrCount);
+  json += "}";
+  return json;
+}
+
+// ================= GIAO DIỆN WEB HIỆN ĐẠI + TỰ CẬP NHẬT =================
+String buildHtmlPage() {
   String html = R"rawliteral(
 <!DOCTYPE html>
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b1120">
 <title>Senergy 4kW + JK BMS 8S</title>
 <style>
 :root{--bg:#0b1120;--card:#131c31;--card-2:#1a2642;--border:#263659;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8}
@@ -458,7 +480,9 @@ body{margin:0;padding:14px;font-family:system-ui,-apple-system,Arial,sans-serif;
 .m-sub{font-size:11px;color:var(--muted);margin-top:3px}
 .soc-head{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:7px}
 .bar-bg{height:10px;background:#0b1120;border-radius:999px;overflow:hidden}
-.bar-fill{height:100%;width:)rawliteral" + String(socShown) + R"rawliteral(%;background:linear-gradient(90deg,#0ea5e9,#10b981)}
+.bar-fill{height:100%;width:0%;background:linear-gradient(90deg,#0ea5e9,#10b981);transition:width .3s}
+.quick-row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+.btn-q{padding:9px 8px;border:1px solid var(--border);border-radius:10px;background:var(--card-2);color:#e2e8f0;font-size:12.5px;font-weight:700;cursor:pointer}
 .field{margin-top:10px}
 label{display:block;font-size:12.5px;color:#cbd5e1;margin-bottom:5px}
 input[type="number"],input[type="time"],input[type="file"]{width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:#0c1426;color:#fff;font-size:14px}
@@ -477,22 +501,29 @@ input[type="number"],input[type="time"],input[type="file"]{width:100%;padding:10
     <div class="hero-top">
       <div>
         <h1 class="title">SENERGY 4kW &bull; JK BMS 8S</h1>
-        <div class="sub">Xả hiện tại: <b>)rawliteral" + String(activeDischargePowerW) + R"rawliteral( W</b> &bull; GPS UART 115200</div>
+        <div class="sub">Xả hiện tại: <b id="activeW">)rawliteral" + String(activeDischargePowerW) + R"rawliteral( W</b> &bull; GPS UART 115200</div>
       </div>
-      <div class="clock">)rawliteral" + String(timeStr) + R"rawliteral(</div>
+      <div class="clock" id="clock">--:--:--</div>
     </div>
     <div class="badges">
-      )rawliteral" + staBadge + apBadge + bmsBadge + R"rawliteral(
-      <span class="pill pill-info">Khung: )rawliteral" + String(bmsFrameCount) + R"rawliteral(</span>
+      <span class="pill pill-warn" id="staBadge">STA: Đang kiểm tra</span>
+      <span class="pill pill-info" id="apBadge">AP: 192.168.4.1</span>
+      <span class="pill pill-err" id="bmsBadge">BMS Offline</span>
+      <span class="pill pill-info" id="frameBadge">Khung: 0</span>
+    </div>
+    <div class="quick-row">
+      <button type="button" class="btn-q" onclick="setQuickW(0)">Tạm xả (0W)</button>
+      <button type="button" class="btn-q" onclick="setQuickW(900)">Xả 900W</button>
+      <button type="button" class="btn-q" onclick="setQuickW(1500)">Xả 1500W</button>
     </div>
   </div>
 
   <div class="card">
     <div class="sec-title"><span>Thu / Phát / Đẩy ngày</span><span>Reset 00:00</span></div>
     <div class="grid-3">
-      <div class="metric"><div class="m-lbl">Thu ngày</div><div class="m-val">)rawliteral" + String(dailyThuKwh, 2) + R"rawliteral( kWh</div><div class="m-sub">PV &amp; sạc pin</div></div>
-      <div class="metric"><div class="m-lbl">Phát ngày</div><div class="m-val">)rawliteral" + String(dailyPhatKwh, 2) + R"rawliteral( kWh</div><div class="m-sub">Phát / xuất lưới</div></div>
-      <div class="metric"><div class="m-lbl">Đẩy ngày</div><div class="m-val">)rawliteral" + String(dailyDayKwh, 2) + R"rawliteral( kWh</div><div class="m-sub">Xả từ ắc quy</div></div>
+      <div class="metric"><div class="m-lbl">Thu ngày</div><div class="m-val" id="thuVal">0.00 kWh</div><div class="m-sub">PV &amp; sạc pin</div></div>
+      <div class="metric"><div class="m-lbl">Phát ngày</div><div class="m-val" id="phatVal">0.00 kWh</div><div class="m-sub">Phát / xuất lưới</div></div>
+      <div class="metric"><div class="m-lbl">Đẩy ngày</div><div class="m-val" id="dayVal">0.00 kWh</div><div class="m-sub">Xả từ ắc quy</div></div>
     </div>
     <form method="POST" action="/reset-daily"><button type="submit" class="btn-sm">Đặt lại thống kê ngày</button></form>
   </div>
@@ -500,22 +531,22 @@ input[type="number"],input[type="time"],input[type="file"]{width:100%;padding:10
   <div class="card">
     <div class="sec-title"><span>Công suất thực tế</span><span>Modbus RTU</span></div>
     <div class="grid-3">
-      <div class="metric"><div class="m-lbl">Công suất PV</div><div class="m-val">)rawliteral" + String((int)invPvPowerW) + R"rawliteral( W</div><div class="m-sub">Pin mặt trời</div></div>
-      <div class="metric"><div class="m-lbl">Công suất Lưới</div><div class="m-val">)rawliteral" + String((int)invGridPowerW) + R"rawliteral( W</div><div class="m-sub">Nhập / Xuất</div></div>
-      <div class="metric"><div class="m-lbl">Công suất Tải</div><div class="m-val">)rawliteral" + String((int)invLoadPowerW) + R"rawliteral( W</div><div class="m-sub">Tiêu thụ</div></div>
+      <div class="metric"><div class="m-lbl">Công suất PV</div><div class="m-val" id="pvVal">0 W</div><div class="m-sub">Pin mặt trời</div></div>
+      <div class="metric"><div class="m-lbl">Công suất Lưới</div><div class="m-val" id="gridVal">0 W</div><div class="m-sub">Nhập / Xuất</div></div>
+      <div class="metric"><div class="m-lbl">Công suất Tải</div><div class="m-val" id="loadVal">0 W</div><div class="m-sub">Tiêu thụ</div></div>
     </div>
   </div>
 
   <div class="card">
     <div class="sec-title"><span>Ắc quy LiFePO4 8S</span><span>CAN 500kbps</span></div>
     <div class="grid-2">
-      <div class="metric"><div class="m-lbl">Áp &amp; Dòng Pin</div><div class="m-val">)rawliteral" + String(invBatVoltageV, 2) + " V / " + String(invBatCurrentA, 1) + R"rawliteral( A</div><div class="m-sub">Dương: sạc &bull; Âm: xả</div></div>
-      <div class="metric"><div class="m-lbl">Cell Min - Max</div><div class="m-val">)rawliteral" + (bmsOnline ? (String(bmsCellMinV, 3) + "V - " + String(bmsCellMaxV, 3) + "V") : "--V - --V") + R"rawliteral(</div><div class="m-sub">Lệch: )rawliteral" + cellDiffStr + " &bull; CAN TX: " + String(canTxCount) + R"rawliteral(</div></div>
+      <div class="metric"><div class="m-lbl">Áp &amp; Dòng Pin</div><div class="m-val" id="batVal">0.00 V / 0.0 A</div><div class="m-sub">Dương: sạc &bull; Âm: xả</div></div>
+      <div class="metric"><div class="m-lbl">Cell Min - Max</div><div class="m-val" id="cellVal">--V - --V</div><div class="m-sub" id="cellSub">Lệch: -- mV &bull; CAN TX: 0</div></div>
     </div>
     <div class="soc-box">
-      <div class="soc-head"><span>Dung lượng pin (SOC)</span><b>)rawliteral" + String(socShown) + R"rawliteral(%</b></div>
-      <div class="bar-bg"><div class="bar-fill"></div></div>
-      <div class="m-sub" style="margin-top:6px">RS485 OK: )rawliteral" + String(modbusOkCount) + " &bull; Lỗi: " + String(modbusErrCount) + R"rawliteral(</div>
+      <div class="soc-head"><span>Dung lượng pin (SOC)</span><b id="socPct">0%</b></div>
+      <div class="bar-bg"><div class="bar-fill" id="socBar"></div></div>
+      <div class="m-sub" style="margin-top:6px" id="mbSub">RS485 OK: 0 &bull; Lỗi: 0</div>
     </div>
   </div>
 
@@ -557,6 +588,44 @@ input[type="number"],input[type="time"],input[type="file"]{width:100%;padding:10
     <button type="submit" class="btn btn-ota">Nạp OTA ngay</button>
   </form>
 </div>
+<script>
+async function refreshStatus(){
+  try{
+    const r = await fetch('/api/status',{cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    document.getElementById('clock').textContent = d.clock;
+    document.getElementById('activeW').textContent = d.activeW + ' W';
+    const sta = document.getElementById('staBadge');
+    sta.textContent = 'STA: ' + d.staIp;
+    sta.className = 'pill ' + (d.staOk ? 'pill-ok' : 'pill-warn');
+    document.getElementById('apBadge').textContent = 'AP: ' + d.apIp;
+    const bms = document.getElementById('bmsBadge');
+    bms.textContent = d.bmsOnline ? 'BMS UART OK' : 'BMS Offline';
+    bms.className = 'pill ' + (d.bmsOnline ? 'pill-ok' : 'pill-err');
+    document.getElementById('frameBadge').textContent = 'Khung: ' + d.bmsFrames;
+    document.getElementById('thuVal').textContent = d.thu.toFixed(2) + ' kWh';
+    document.getElementById('phatVal').textContent = d.phat.toFixed(2) + ' kWh';
+    document.getElementById('dayVal').textContent = d.day.toFixed(2) + ' kWh';
+    document.getElementById('pvVal').textContent = d.pv + ' W';
+    document.getElementById('gridVal').textContent = d.grid + ' W';
+    document.getElementById('loadVal').textContent = d.load + ' W';
+    document.getElementById('batVal').textContent = d.batV.toFixed(2) + ' V / ' + d.batA.toFixed(1) + ' A';
+    document.getElementById('cellVal').textContent = d.cells;
+    document.getElementById('cellSub').textContent = 'Lệch: ' + d.diff + ' \u2022 CAN TX: ' + d.canTx;
+    document.getElementById('socPct').textContent = d.soc + '%';
+    document.getElementById('socBar').style.width = d.soc + '%';
+    document.getElementById('mbSub').textContent = 'RS485 OK: ' + d.mbOk + ' \u2022 Lỗi: ' + d.mbErr;
+  }catch(e){}
+}
+async function setQuickW(w){
+  const body = new URLSearchParams({watts:String(w)});
+  await fetch('/quick-discharge',{method:'POST',body});
+  refreshStatus();
+}
+refreshStatus();
+setInterval(refreshStatus,2000);
+</script>
 </body>
 </html>
 )rawliteral";
@@ -564,6 +633,17 @@ input[type="number"],input[type="time"],input[type="file"]{width:100%;padding:10
 }
 
 void handleRoot() { server.send(200, "text/html", buildHtmlPage()); }
+
+void handleStatusApi() { server.send(200, "application/json", buildStatusJson()); }
+
+void handleQuickDischarge() {
+  if (server.hasArg("watts")) {
+    int targetW = constrain(server.arg("watts").toInt(), 0, 4000);
+    activeDischargePowerW = targetW;
+    writeInverterPowerW(activeDischargePowerW);
+  }
+  server.send(200, "text/plain; charset=UTF-8", "OK");
+}
 
 void handleSave() {
   if (server.hasArg("gridTie")) gridTiePowerW = server.arg("gridTie").toInt();
@@ -613,6 +693,8 @@ void setup() {
   configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
 
   server.on("/", handleRoot);
+  server.on("/api/status", HTTP_GET, handleStatusApi);
+  server.on("/quick-discharge", HTTP_POST, handleQuickDischarge);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/reset-daily", HTTP_POST, handleResetDaily);
 

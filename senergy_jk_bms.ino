@@ -7,6 +7,7 @@
 #include <Update.h>
 #include <HardwareSerial.h>
 #include <time.h>
+#include <math.h>
 #include "driver/twai.h"
 
 const char* DEFAULT_WIFI_SSID = "TUAN BIEN";
@@ -63,6 +64,8 @@ struct SystemState {
   float bmsTempC = 38.0f;
   float capacityAh = 280.0f;
   bool  canReady = false;
+  bool  rs485Ok = false;
+  uint16_t rs485Base = 0;
 
   // Cài đặt Inverter Senergy 4kW
   int   invChargeMaxW = 2000;
@@ -156,10 +159,13 @@ void sendSenergyCanFrames() {
   };
   sendCanFrame(0x355, d355, 8);
 
-  float v_use = (st.batV > 10.0f) ? st.batV : 27.0f;
+  float v_use = (st.batV >= 18.0f && st.batV <= 36.0f) ? st.batV : 27.0f;
+  float i_use = (fabs(st.batA) <= 250.0f) ? st.batA : 0.0f;
+  float t_use = (st.bmsTempC >= -20.0f && st.bmsTempC <= 90.0f) ? st.bmsTempC : 35.0f;
+
   int16_t v_real = (int16_t)(v_use * 100.0f);
-  int16_t i_real = (int16_t)(st.batA * 10.0f);
-  int16_t t_real = (int16_t)(st.bmsTempC * 10.0f);
+  int16_t i_real = (int16_t)(i_use * 10.0f);
+  int16_t t_real = (int16_t)(t_use * 10.0f);
   uint8_t d356[8] = {
     (uint8_t)(v_real & 0xFF), (uint8_t)(v_real >> 8),
     (uint8_t)(i_real & 0xFF), (uint8_t)(i_real >> 8),
@@ -209,8 +215,11 @@ bool readRegs(uint8_t id, uint16_t reg, uint16_t count, uint16_t* out) {
   uint8_t resp[160];
   size_t idx = 0;
   unsigned long t0 = millis();
-  while (idx < need && (millis() - t0) < 600) {
-    if (Serial485.available()) resp[idx++] = Serial485.read();
+  while (idx < need && (millis() - t0) < 400) {
+    if (Serial485.available()) {
+      resp[idx++] = Serial485.read();
+      t0 = millis();
+    }
   }
   if (idx < need || resp[0] != id || resp[1] != 0x03) return false;
   uint16_t rCrc = ((uint16_t)resp[need - 1] << 8) | resp[need - 2];
@@ -240,8 +249,11 @@ bool writeSingleReg(uint8_t id, uint16_t reg, uint16_t val) {
   uint8_t resp[8];
   size_t idx = 0;
   unsigned long t0 = millis();
-  while (idx < 8 && (millis() - t0) < 600) {
-    if (Serial485.available()) resp[idx++] = Serial485.read();
+  while (idx < 8 && (millis() - t0) < 400) {
+    if (Serial485.available()) {
+      resp[idx++] = Serial485.read();
+      t0 = millis();
+    }
   }
   return (idx == 8 && resp[0] == id && resp[1] == 0x06);
 }
@@ -270,12 +282,45 @@ void applySenergySettings() {
 
 void pollSenergy() {
   uint16_t r[12] = {0};
-  if (!readRegs(SENERGY_ID, 0x0000, 10, r)) return;
-  st.pvW         = (float)r[0];
-  st.gridW       = (float)((int16_t)r[1]);
-  st.loadW       = (float)r[2];
-  st.backupLoadW = (float)r[3];
-  st.batW        = (float)((int16_t)r[4]);
+  const uint16_t bases[] = {0x0000, 0x0100, 0x0400, 0x1000};
+  bool ok = false;
+  uint16_t usedBase = 0;
+
+  for (size_t k = 0; k < sizeof(bases) / sizeof(bases[0]); k++) {
+    if (readRegs(SENERGY_ID, bases[k], 6, r)) {
+      ok = true;
+      usedBase = bases[k];
+      break;
+    }
+    delay(30);
+  }
+
+  st.rs485Ok = ok;
+  if (!ok) return;
+  st.rs485Base = usedBase;
+
+  float pv = (float)r[0];
+  float gr = (float)((int16_t)r[1]);
+  float ld = (float)r[2];
+  float bk = (float)r[3];
+  float bt = (float)((int16_t)r[4]);
+
+  // Nếu giá trị có vẻ theo đơn vị 0.1W (VD: > 12000 cho biến tần 4kW) thì chia 10
+  if (fabs(pv) > 12000.0f || fabs(gr) > 12000.0f || fabs(ld) > 12000.0f) {
+    pv *= 0.1f;
+    gr *= 0.1f;
+    ld *= 0.1f;
+    bk *= 0.1f;
+    bt *= 0.1f;
+  }
+
+  st.pvW = pv;
+  st.gridW = gr;
+  st.loadW = ld;
+  st.backupLoadW = bk;
+  if (fabs(bt) > 0.5f && fabs(bt) <= 8000.0f) {
+    st.batW = bt;
+  }
 }
 
 // ==========================================
@@ -313,6 +358,23 @@ void applyJKBmsCurrentLimits() {
   sendJKFrameWithCrc(cmdDis, 19);
 }
 
+// Chuyển đổi dòng điện JK-BMS (xử lý cả mã bù 2 và bit dấu MSB 0x8000)
+float decodeJKCurrentRaw(int32_t raw) {
+  float a = raw * 0.01f;
+  if (fabs(a) > 250.0f) {
+    // Một số bản JK dùng bit 15 làm dấu (0x8000 = âm) thay vì số âm 16-bit
+    uint16_t u16 = (uint16_t)(raw & 0xFFFF);
+    if (u16 & 0x8000) {
+      int32_t mag = (int32_t)(u16 & 0x7FFF);
+      a = -(mag * 0.01f);
+    }
+  }
+  if (fabs(a) > 250.0f) {
+    a = raw * 0.001f;
+  }
+  return a;
+}
+
 void pollJKBMS() {
   uint8_t req[21] = {
     0x4E, 0x57, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00,
@@ -339,6 +401,8 @@ void pollJKBMS() {
   int validCells = 0;
   float rawBatV = 0.0f;
   int parsedSoc = -1;
+  bool gotCurrent = false;
+  float parsedCurrent = 0.0f;
 
   for (size_t i = 10; i + 2 < len; i++) {
     if (buf[i] == 0x79 && i + 1 < len) {
@@ -358,10 +422,12 @@ void pollJKBMS() {
           }
         }
       }
+      i += 1 + buf[i + 1];
     } else if (buf[i] == 0x80 && i + 2 < len) {
       int16_t rawT = (int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
       if (rawT > 100) st.bmsTempC = (float)(rawT - 100);
       else st.bmsTempC = (float)rawT;
+      i += 2;
     } else if (buf[i] == 0x83 && i + 2 < len) {
       uint16_t u16 = (((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
       float vCandidate = u16 * 0.01f;
@@ -370,16 +436,21 @@ void pollJKBMS() {
       } else if (u16 * 0.001f >= 18.0f && u16 * 0.001f <= 36.0f) {
         rawBatV = u16 * 0.001f;
       }
+      i += 2;
     } else if (buf[i] == 0x84 && i + 2 < len) {
-      int16_t rawI = (int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
-      float amp = rawI * 0.01f;
-      if (fabs(amp) > 250.0f) amp = rawI * 0.1f;
-      st.batA = amp;
+      int16_t rawI16 = (int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
+      float amp = decodeJKCurrentRaw((int32_t)rawI16);
+      if (fabs(amp) <= 250.0f) {
+        parsedCurrent = amp;
+        gotCurrent = true;
+      }
+      i += 2;
     } else if (buf[i] == 0x85 && i + 1 < len) {
       uint8_t s = buf[i + 1];
       if (s <= 100) {
         parsedSoc = (int)s;
       }
+      i += 1;
     }
   }
 
@@ -393,12 +464,21 @@ void pollJKBMS() {
     st.batV = sumCells;
   }
 
+  if (gotCurrent && fabs(parsedCurrent) <= 250.0f) {
+    st.batA = parsedCurrent;
+  }
+
   if (mn < 90.0f && mx > 0.0f) {
     st.cellMinV = mn;
     st.cellMaxV = mx;
     st.cellDeltaMv = (mx - mn) * 1000.0f;
   }
-  if (st.batV > 1.0f) st.batW = st.batV * st.batA;
+
+  if (st.batV > 1.0f && fabs(st.batA) <= 250.0f) {
+    st.batW = st.batV * st.batA;
+  } else if (!st.rs485Ok) {
+    st.batW = 0.0f;
+  }
 }
 
 // ==========================================
@@ -460,6 +540,8 @@ String buildStateJson() {
   j += "\"clock\":\"" + getClockString() + "\",";
   j += "\"sta\":" + String(st.staConnected ? "true" : "false") + ",";
   j += "\"can\":" + String(st.canReady ? "true" : "false") + ",";
+  j += "\"rs485\":" + String(st.rs485Ok ? "true" : "false") + ",";
+  j += "\"rs485Base\":" + String(st.rs485Base) + ",";
   j += "\"ssid\":\"" + st.wifiSsid + "\",";
   j += "\"ip\":\"" + st.activeIp + "\",";
   j += "\"gridV\":" + String(st.gridV, 0) + ",";
@@ -676,9 +758,10 @@ async function refreshData(){
     const d=await r.json();
     document.getElementById('clock').textContent=d.clock;
     const canTag=d.can?'CAN 500k OK':'CAN OFF';
+    const rsTag=d.rs485?`RS485 OK(0x${Number(d.rs485Base).toString(16)})`:'RS485 NO';
     document.getElementById('net-txt').textContent=d.sta
-      ? `Wi-Fi: ${d.ssid} (${d.ip}) · ${canTag}`
-      : `AP: ESP32_SolarBMS (192.168.4.1) · ${canTag}`;
+      ? `Wi-Fi: ${d.ssid} (${d.ip}) · ${canTag} · ${rsTag}`
+      : `AP: ESP32_SolarBMS (192.168.4.1) · ${canTag} · ${rsTag}`;
     document.getElementById('grid-v').textContent=`${Number(d.gridV).toFixed(0)} V`;
     document.getElementById('pv-w').textContent=`${Number(d.pvW).toFixed(0)} W`;
     document.getElementById('backup-w').textContent=`${Number(d.backupW).toFixed(0)} W`;

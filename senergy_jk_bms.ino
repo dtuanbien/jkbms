@@ -1,5 +1,5 @@
 // ==========================================
-// TEST KHUNG CAN PYLON 500KBPS CHO SENERGY
+// BƯỚC 1: TEST CAN PYLON 500KBPS (NHỊP 500MS)
 // ==========================================
 #include <WiFi.h>
 #include <Preferences.h>
@@ -15,31 +15,31 @@ const char* DEFAULT_WIFI_PASS = "76767676";
 const char* AP_SSID = "ESP32_SolarBMS";
 const char* AP_PASS = "12345678";
 
-// JK-BMS trên UART2 (115200 baud)
 #define BMS_RX_PIN 16
 #define BMS_TX_PIN 17
 #define BMS_BAUD   115200
 
-// CAN Bus TWAI 500kbps -> Senergy
 #define CAN_TX_PIN 21
 #define CAN_RX_PIN 22
 
-// Thông số hệ 8S 280Ah gửi qua CAN Pylontech
-const float INV_CHG_VOLT    = 27.6f;   // 3.45V x 8 cell
-const float INV_DISCHG_CUTV = 23.2f;   // 2.90V x 8 cell
-const float BMS_MAX_CHG_A   = 100.0f;
+// Thông số hệ 8S 280Ah
+const float INV_CHG_VOLT    = 27.6f;   // ~3.45V x 8 cell
+const float INV_DISCHG_CUTV = 23.2f;   // ~2.90V x 8 cell
+const float BMS_MAX_CHG_A   = 80.0f;
 const float BMS_MAX_DIS_A   = 100.0f;
-const float PACK_CAP_AH     = 280.0f;
 
 HardwareSerial SerialBMS(2);
 WebServer server(80);
 Preferences prefs;
 
-struct CanTestState {
+struct CanStep1State {
   bool canReady = false;
-  uint32_t txCount = 0;
-  uint32_t txErrCount = 0;
-  uint32_t busOffCount = 0;
+  uint32_t txOk = 0;
+  uint32_t txFail = 0;
+  uint32_t busOff = 0;
+  uint32_t cnt351 = 0;
+  uint32_t cnt355 = 0;
+  uint32_t cnt356 = 0;
   float batV = 27.16f;
   float batA = 0.0f;
   int soc = 75;
@@ -50,7 +50,7 @@ struct CanTestState {
   String activeIp = "";
 };
 
-CanTestState st;
+CanStep1State st;
 unsigned long lastPoll = 0;
 unsigned long lastCan  = 0;
 
@@ -60,8 +60,8 @@ void initCanBus() {
     (gpio_num_t)CAN_RX_PIN,
     TWAI_MODE_NORMAL
   );
-  g_config.tx_queue_len = 16;
-  g_config.rx_queue_len = 8;
+  g_config.tx_queue_len = 32;
+  g_config.rx_queue_len = 16;
 
   twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
@@ -74,16 +74,16 @@ void initCanBus() {
   }
 }
 
-void sendCanFrame(uint32_t id, const uint8_t* data, uint8_t len) {
-  if (!st.canReady) return;
+bool sendOneFrame(uint32_t id, const uint8_t* data, uint8_t len) {
+  if (!st.canReady) return false;
 
-  twai_status_info_t status;
-  if (twai_get_status_info(&status) == ESP_OK) {
-    if (status.state == TWAI_STATE_BUS_OFF) {
-      st.busOffCount++;
-      twai_initiate_recovery();
-      return;
-    }
+  twai_status_info_t info;
+  if (twai_get_status_info(&info) == ESP_OK && info.state == TWAI_STATE_BUS_OFF) {
+    st.busOff++;
+    twai_initiate_recovery();
+    delay(50);
+    twai_start();
+    return false;
   }
 
   twai_message_t msg = {};
@@ -95,14 +95,16 @@ void sendCanFrame(uint32_t id, const uint8_t* data, uint8_t len) {
     msg.data[i] = data[i];
   }
 
-  if (twai_transmit(&msg, pdMS_TO_TICKS(25)) == ESP_OK) {
-    st.txCount++;
+  if (twai_transmit(&msg, pdMS_TO_TICKS(50)) == ESP_OK) {
+    st.txOk++;
+    return true;
   } else {
-    st.txErrCount++;
+    st.txFail++;
+    return false;
   }
 }
 
-void sendPylonCanFrames() {
+void sendCanStep1() {
   if (!st.canReady) return;
 
   // 0x351: Charge V (0.1V), Charge I (0.1A), Discharge I (0.1A), Discharge Cut V (0.1V)
@@ -117,7 +119,8 @@ void sendPylonCanFrames() {
     (uint8_t)(dis_i & 0xFF), (uint8_t)(dis_i >> 8),
     (uint8_t)(dis_v & 0xFF), (uint8_t)(dis_v >> 8)
   };
-  sendCanFrame(0x351, d351, 8);
+  if (sendOneFrame(0x351, d351, 8)) st.cnt351++;
+  delay(8);
 
   // 0x355: SOC (%), SOH (%)
   uint16_t soc_u16 = (uint16_t)max(0, min(100, st.soc));
@@ -127,7 +130,8 @@ void sendPylonCanFrames() {
     (uint8_t)(soh_u16 & 0xFF), (uint8_t)(soh_u16 >> 8),
     0x00, 0x00, 0x00, 0x00
   };
-  sendCanFrame(0x355, d355, 8);
+  if (sendOneFrame(0x355, d355, 8)) st.cnt355++;
+  delay(8);
 
   // 0x356: Pack V (0.01V), Current (0.1A), Temp (0.1C)
   float v_use = (st.batV >= 18.0f && st.batV <= 36.0f) ? st.batV : 27.16f;
@@ -143,15 +147,12 @@ void sendPylonCanFrames() {
     (uint8_t)(t_real & 0xFF), (uint8_t)(t_real >> 8),
     0x00, 0x00
   };
-  sendCanFrame(0x356, d356, 8);
+  if (sendOneFrame(0x356, d356, 8)) st.cnt356++;
+  delay(8);
 
-  // 0x359, 0x35C, 0x35E: trạng thái & tên giao thức PYLON
+  // 0x359: Trạng thái / cờ cảnh báo & bảo vệ
   uint8_t d359[8] = {0x00, 0x00, 0x00, 0x00, 0x01, 0x50, 0x4E, 0x00};
-  uint8_t d35c[2] = {0xC0, 0x00};
-  uint8_t d35e[8] = {'P', 'Y', 'L', 'O', 'N', ' ', ' ', ' '};
-  sendCanFrame(0x359, d359, 8);
-  sendCanFrame(0x35C, d35c, 2);
-  sendCanFrame(0x35E, d35e, 8);
+  sendOneFrame(0x359, d359, 8);
 }
 
 float decodeJKCurrentRaw(int32_t raw) {
@@ -235,13 +236,15 @@ void initWifi() {
 String buildJson() {
   String j = "{";
   j += "\"can\":" + String(st.canReady ? "true" : "false") + ",";
-  j += "\"txOk\":" + String(st.txCount) + ",";
-  j += "\"txErr\":" + String(st.txErrCount) + ",";
-  j += "\"busOff\":" + String(st.busOffCount) + ",";
+  j += "\"txOk\":" + String(st.txOk) + ",";
+  j += "\"txFail\":" + String(st.txFail) + ",";
+  j += "\"busOff\":" + String(st.busOff) + ",";
+  j += "\"c351\":" + String(st.cnt351) + ",";
+  j += "\"c355\":" + String(st.cnt355) + ",";
+  j += "\"c356\":" + String(st.cnt356) + ",";
   j += "\"batV\":" + String(st.batV, 2) + ",";
   j += "\"batA\":" + String(st.batA, 2) + ",";
   j += "\"soc\":" + String(st.soc) + ",";
-  j += "\"temp\":" + String(st.bmsTempC, 1) + ",";
   j += "\"ip\":\"" + st.activeIp + "\",";
   j += "\"ssid\":\"" + st.wifiSsid + "\"";
   j += "}";
@@ -252,7 +255,7 @@ String renderPage() {
   return R"rawliteral(
 <!doctype html><html lang="vi"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Test CAN PYLON 500k</title>
+<title>Bước 1 - Test CAN 500k</title>
 <style>
 body{font-family:system-ui,sans-serif;background:#080e1a;color:#f1f5f9;margin:0;padding:14px}
 .box{background:#0d1526;border:1px solid #1e293b;border-radius:14px;padding:14px;margin-bottom:12px}
@@ -264,11 +267,12 @@ input{border:1px solid #334155;background:#080e1a;color:#fff}
 button{border:0;background:#0284c7;color:#fff;font-weight:700}
 </style></head><body>
 <div class="box">
-  <h3 style="margin-top:0">Test CAN PYLON 500kbps -> Senergy</h3>
+  <h3 style="margin-top:0">Bước 1: Đổi cách phát CAN (500ms)</h3>
   <div class="row"><span>Trạng thái CAN</span><b id="can">--</b></div>
-  <div class="row"><span>Khung gửi thành công</span><b id="txOk">0</b></div>
-  <div class="row"><span>Lỗi gửi / Bus-Off</span><b id="txErr">0 / 0</b></div>
-  <div class="row"><span>Áp / Dòng / SOC pin</span><b id="bms">--</b></div>
+  <div class="row"><span>Gửi thành công</span><b id="txOk">0</b></div>
+  <div class="row"><span>Lỗi gửi / Bus-Off</span><b id="txFail">0 / 0</b></div>
+  <div class="row"><span>Đếm 0x351 / 0x355 / 0x356</span><b id="ids">0 / 0 / 0</b></div>
+  <div class="row"><span>Pin (V / A / SOC)</span><b id="bms">--</b></div>
   <div class="row"><span>Mạng</span><b id="net">--</b></div>
 </div>
 <form class="box" method="POST" action="/update" enctype="multipart/form-data">
@@ -284,7 +288,8 @@ async function tick(){
     const d=await r.json();
     document.getElementById('can').textContent=d.can?'500kbps ACTIVE':'OFF';
     document.getElementById('txOk').textContent=d.txOk;
-    document.getElementById('txErr').textContent=`${d.txErr} / ${d.busOff}`;
+    document.getElementById('txFail').textContent=`${d.txFail} / ${d.busOff}`;
+    document.getElementById('ids').textContent=`${d.c351} / ${d.c355} / ${d.c356}`;
     document.getElementById('bms').textContent=`${Number(d.batV).toFixed(2)}V · ${Number(d.batA).toFixed(2)}A · ${d.soc}%`;
     document.getElementById('net').textContent=`${d.ssid} (${d.ip})`;
   }catch(e){}
@@ -326,9 +331,9 @@ void setup() {
 void loop() {
   server.handleClient();
   unsigned long now = millis();
-  if (now - lastCan >= 1000) {
+  if (now - lastCan >= 500) {
     lastCan = now;
-    sendPylonCanFrames();
+    sendCanStep1();
   }
   if (now - lastPoll >= 3000) {
     lastPoll = now;

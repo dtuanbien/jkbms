@@ -1,5 +1,5 @@
 // ==========================================
-// 1. CẤU HÌNH WIFI & THỜI GIAN
+// 1. CẤU HÌNH WIFI, THỜI GIAN & CAN BUS
 // ==========================================
 #include <WiFi.h>
 #include <Preferences.h>
@@ -7,6 +7,7 @@
 #include <Update.h>
 #include <HardwareSerial.h>
 #include <time.h>
+#include "driver/twai.h"
 
 const char* DEFAULT_WIFI_SSID = "TUAN BIEN";
 const char* DEFAULT_WIFI_PASS = "76767676";
@@ -15,20 +16,25 @@ const char* AP_SSID = "ESP32_SolarBMS";
 const char* AP_PASS = "12345678";
 
 const unsigned long POLL_MS = 3000;  // 3s đọc BMS & Inverter
+const unsigned long CAN_MS  = 1000;  // 1s gửi khung CAN cho Senergy
 
 // ==========================================
 // 2. CHÂN GIAO TIẾP PHẦN CỨNG
 // ==========================================
-// UART1 -> Mạch chuyển đổi RS485 (Senergy 4kW)
+// UART1 -> RS485 Senergy 4kW
 #define RS485_RX_PIN 25
 #define RS485_TX_PIN 26
 #define RS485_BAUD   9600
 #define SENERGY_ID   1
 
-// UART2 -> JK-BMS (RS485 ở chân 16/17, KHÔNG nối chân VBAT ~25V)
+// UART2 -> JK-BMS (chân 16/17, KHÔNG nối chân VBAT ~25V)
 #define BMS_RX_PIN   16
 #define BMS_TX_PIN   17
 #define BMS_BAUD     115200
+
+// CAN Bus (TWAI 500kbps) -> Senergy 4kW
+#define CAN_TX_PIN   21
+#define CAN_RX_PIN   22
 
 HardwareSerial Serial485(1);
 HardwareSerial SerialBMS(2);
@@ -56,6 +62,7 @@ struct SystemState {
   float invTempC = 35.0f;
   float bmsTempC = 38.0f;
   float capacityAh = 280.0f;
+  bool  canReady = false;
 
   // Cài đặt Inverter Senergy 4kW
   int   invChargeMaxW = 2000;
@@ -81,9 +88,96 @@ struct SystemState {
 
 SystemState st;
 unsigned long lastPoll = 0;
+unsigned long lastCan  = 0;
 
 // ==========================================
-// 4. MODBUS RTU CHO SENERGY 4KW
+// 4. CAN BUS 500KBPS CHO SENERGY 4KW
+// ==========================================
+void initCanBus() {
+  twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(
+    (gpio_num_t)CAN_TX_PIN,
+    (gpio_num_t)CAN_RX_PIN,
+    TWAI_MODE_NORMAL
+  );
+  g_config.tx_queue_len = 16;
+  g_config.rx_queue_len = 8;
+
+  twai_timing_config_t t_config = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+  if (twai_driver_install(&g_config, &t_config, &f_config) == ESP_OK &&
+      twai_start() == ESP_OK) {
+    st.canReady = true;
+  } else {
+    st.canReady = false;
+  }
+}
+
+void sendCanFrame(uint32_t id, const uint8_t* data, uint8_t len) {
+  if (!st.canReady) return;
+  twai_status_info_t status;
+  if (twai_get_status_info(&status) == ESP_OK && status.state == TWAI_STATE_BUS_OFF) {
+    twai_initiate_recovery();
+    return;
+  }
+  twai_message_t msg = {};
+  msg.identifier = id;
+  msg.extd = 0;
+  msg.rtr = 0;
+  msg.data_length_code = (len > 8) ? 8 : len;
+  for (uint8_t i = 0; i < msg.data_length_code; i++) {
+    msg.data[i] = data[i];
+  }
+  twai_transmit(&msg, pdMS_TO_TICKS(20));
+}
+
+void sendSenergyCanFrames() {
+  if (!st.canReady) return;
+
+  uint16_t chg_v = (uint16_t)(max(20.0f, st.invChargeVolt) * 10.0f);
+  uint16_t chg_i = (uint16_t)(max(0.0f, st.bmsMaxChargeA) * 10.0f);
+  uint16_t dis_i = (uint16_t)(max(0.0f, st.bmsMaxDischargeA) * 10.0f);
+  uint16_t dis_v = (uint16_t)(max(18.0f, st.invDischargeCutV) * 10.0f);
+
+  uint8_t d351[8] = {
+    (uint8_t)(chg_v & 0xFF), (uint8_t)(chg_v >> 8),
+    (uint8_t)(chg_i & 0xFF), (uint8_t)(chg_i >> 8),
+    (uint8_t)(dis_i & 0xFF), (uint8_t)(dis_i >> 8),
+    (uint8_t)(dis_v & 0xFF), (uint8_t)(dis_v >> 8)
+  };
+  sendCanFrame(0x351, d351, 8);
+
+  uint16_t soc_u16 = (uint16_t)max(0, min(100, st.soc));
+  uint16_t soh_u16 = 100;
+  uint8_t d355[8] = {
+    (uint8_t)(soc_u16 & 0xFF), (uint8_t)(soc_u16 >> 8),
+    (uint8_t)(soh_u16 & 0xFF), (uint8_t)(soh_u16 >> 8),
+    0x00, 0x00, 0x00, 0x00
+  };
+  sendCanFrame(0x355, d355, 8);
+
+  float v_use = (st.batV > 10.0f) ? st.batV : 27.0f;
+  int16_t v_real = (int16_t)(v_use * 100.0f);
+  int16_t i_real = (int16_t)(st.batA * 10.0f);
+  int16_t t_real = (int16_t)(st.bmsTempC * 10.0f);
+  uint8_t d356[8] = {
+    (uint8_t)(v_real & 0xFF), (uint8_t)(v_real >> 8),
+    (uint8_t)(i_real & 0xFF), (uint8_t)(i_real >> 8),
+    (uint8_t)(t_real & 0xFF), (uint8_t)(t_real >> 8),
+    0x00, 0x00
+  };
+  sendCanFrame(0x356, d356, 8);
+
+  uint8_t d359[8] = {0x00, 0x00, 0x00, 0x00, 0x01, 0x50, 0x4E, 0x00};
+  uint8_t d35c[2] = {0xC0, 0x00};
+  uint8_t d35e[8] = {'P', 'Y', 'L', 'O', 'N', ' ', ' ', ' '};
+  sendCanFrame(0x359, d359, 8);
+  sendCanFrame(0x35C, d35c, 2);
+  sendCanFrame(0x35E, d35e, 8);
+}
+
+// ==========================================
+// 5. MODBUS RTU CHO SENERGY 4KW
 // ==========================================
 uint16_t modbusCRC(const uint8_t* p, size_t len) {
   uint16_t crc = 0xFFFF;
@@ -185,7 +279,7 @@ void pollSenergy() {
 }
 
 // ==========================================
-// 5. ĐỌC & GHI DÒNG SẠC/XẢ JK-BMS (CHÂN 16/17)
+// 6. ĐỌC & GHI DÒNG SẠC/XẢ JK-BMS (CHÂN 16/17)
 // ==========================================
 void sendJKFrameWithCrc(uint8_t* frame, size_t lenWithoutCrc) {
   uint32_t sum = 0;
@@ -241,29 +335,62 @@ void pollJKBMS() {
   if (len < 60 || buf[0] != 0x4E || buf[1] != 0x57) return;
 
   float mn = 99.0f, mx = 0.0f;
-  for (size_t i = 10; i + 4 < len; i++) {
-    if (buf[i] == 0x79) {
+  float sumCells = 0.0f;
+  int validCells = 0;
+  float rawBatV = 0.0f;
+  int parsedSoc = -1;
+
+  for (size_t i = 10; i + 2 < len; i++) {
+    if (buf[i] == 0x79 && i + 1 < len) {
       int nCells = min(8, (int)(buf[i + 1] / 3));
+      sumCells = 0.0f;
+      validCells = 0;
       for (int c = 0; c < nCells; c++) {
         size_t pos = i + 2 + c * 3;
         if (pos + 2 < len) {
           float v = (((uint16_t)buf[pos + 1] << 8) | buf[pos + 2]) / 1000.0f;
           st.cellV[c] = v;
           if (v > 0.5f) {
+            sumCells += v;
+            validCells++;
             if (v < mn) mn = v;
             if (v > mx) mx = v;
           }
         }
       }
     } else if (buf[i] == 0x80 && i + 2 < len) {
-      st.bmsTempC = (float)((int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]));
+      int16_t rawT = (int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
+      if (rawT > 100) st.bmsTempC = (float)(rawT - 100);
+      else st.bmsTempC = (float)rawT;
     } else if (buf[i] == 0x83 && i + 2 < len) {
-      st.batV = (((uint16_t)buf[i + 1] << 8) | buf[i + 2]) * 0.01f;
+      uint16_t u16 = (((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
+      float vCandidate = u16 * 0.01f;
+      if (vCandidate >= 18.0f && vCandidate <= 36.0f) {
+        rawBatV = vCandidate;
+      } else if (u16 * 0.001f >= 18.0f && u16 * 0.001f <= 36.0f) {
+        rawBatV = u16 * 0.001f;
+      }
     } else if (buf[i] == 0x84 && i + 2 < len) {
-      st.batA = ((int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2])) * 0.01f;
+      int16_t rawI = (int16_t)(((uint16_t)buf[i + 1] << 8) | buf[i + 2]);
+      float amp = rawI * 0.01f;
+      if (fabs(amp) > 250.0f) amp = rawI * 0.1f;
+      st.batA = amp;
     } else if (buf[i] == 0x85 && i + 1 < len) {
-      st.soc = buf[i + 1];
+      uint8_t s = buf[i + 1];
+      if (s <= 100) {
+        parsedSoc = (int)s;
+      }
     }
+  }
+
+  if (parsedSoc >= 0) {
+    st.soc = parsedSoc;
+  }
+
+  if (rawBatV >= 18.0f && rawBatV <= 36.0f) {
+    st.batV = rawBatV;
+  } else if (validCells >= 8 && sumCells >= 18.0f && sumCells <= 36.0f) {
+    st.batV = sumCells;
   }
 
   if (mn < 90.0f && mx > 0.0f) {
@@ -275,7 +402,7 @@ void pollJKBMS() {
 }
 
 // ==========================================
-// 6. LƯU & ĐỔI WIFI QUA AP DỰ PHÒNG + NTP
+// 7. LƯU & ĐỔI WIFI QUA AP DỰ PHÒNG + NTP
 // ==========================================
 void loadSavedWifi() {
   prefs.begin("solar_wifi", true);
@@ -321,16 +448,18 @@ void initWifiWithFallback() {
 }
 
 // ==========================================
-// 7. WEB GIÁM SÁT, CÀI ĐẶT, ĐỔI WIFI & OTA
+// 8. WEB GIÁM SÁT, CÀI ĐẶT, ĐỔI WIFI & OTA
 // ==========================================
 String buildStateJson() {
   float remAh = (st.soc > 0) ? (st.soc * st.capacityAh / 100.0f) : 0.0f;
-  float totalKwh = (st.capacityAh * (st.batV > 1.0f ? st.batV : 27.0f)) / 1000.0f;
-  float remKwh = (remAh * (st.batV > 1.0f ? st.batV : 27.0f)) / 1000.0f;
+  float vRef = (st.batV > 10.0f) ? st.batV : 27.16f;
+  float totalKwh = (st.capacityAh * vRef) / 1000.0f;
+  float remKwh = (remAh * vRef) / 1000.0f;
 
   String j = "{";
   j += "\"clock\":\"" + getClockString() + "\",";
   j += "\"sta\":" + String(st.staConnected ? "true" : "false") + ",";
+  j += "\"can\":" + String(st.canReady ? "true" : "false") + ",";
   j += "\"ssid\":\"" + st.wifiSsid + "\",";
   j += "\"ip\":\"" + st.activeIp + "\",";
   j += "\"gridV\":" + String(st.gridV, 0) + ",";
@@ -348,7 +477,7 @@ String buildStateJson() {
   j += "\"deltaMv\":" + String(st.cellDeltaMv, 0) + ",";
   j += "\"chgCutV\":" + String(st.invChargeVolt, 2) + ",";
   j += "\"capAh\":" + String(st.capacityAh, 0) + ",";
-  j += "\"remAh\":" + String(remAh, 0) + ",";
+  j += "\"remAh\":" + String(remAh, 1) + ",";
   j += "\"totalKwh\":" + String(totalKwh, 1) + ",";
   j += "\"remKwh\":" + String(remKwh, 1) + ",";
   j += "\"cells\":[";
@@ -546,9 +675,10 @@ async function refreshData(){
     if(!r.ok) return;
     const d=await r.json();
     document.getElementById('clock').textContent=d.clock;
+    const canTag=d.can?'CAN 500k OK':'CAN OFF';
     document.getElementById('net-txt').textContent=d.sta
-      ? `Wi-Fi: ${d.ssid} (${d.ip})`
-      : `AP: ESP32_SolarBMS (192.168.4.1)`;
+      ? `Wi-Fi: ${d.ssid} (${d.ip}) · ${canTag}`
+      : `AP: ESP32_SolarBMS (192.168.4.1) · ${canTag}`;
     document.getElementById('grid-v').textContent=`${Number(d.gridV).toFixed(0)} V`;
     document.getElementById('pv-w').textContent=`${Number(d.pvW).toFixed(0)} W`;
     document.getElementById('backup-w').textContent=`${Number(d.backupW).toFixed(0)} W`;
@@ -572,7 +702,7 @@ async function refreshData(){
     document.getElementById('bat-a').textContent=`${amp>=0?'+':''}${amp.toFixed(2)} A`;
     document.getElementById('bms-temp').textContent=`${Number(d.bmsTemp).toFixed(1)} °C`;
     document.getElementById('cap-total').textContent=`${Number(d.totalKwh).toFixed(1)} kWh · ${Number(d.capAh).toFixed(0)} Ah`;
-    document.getElementById('cap-rem').textContent=`${Number(d.remKwh).toFixed(1)} kWh · ${Number(d.remAh).toFixed(0)} Ah`;
+    document.getElementById('cap-rem').textContent=`${Number(d.remKwh).toFixed(1)} kWh · ${Number(d.remAh).toFixed(1)} Ah`;
     document.getElementById('delta-mv').textContent=`${Number(d.deltaMv).toFixed(0)} mV`;
     document.getElementById('chg-cut').textContent=`${Number(d.chgCutV).toFixed(2)}V`;
     renderCells(d.cells||[0,0,0,0,0,0,0,0]);
@@ -680,6 +810,7 @@ void setup() {
   Serial.begin(115200);
   Serial485.begin(RS485_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
   SerialBMS.begin(BMS_BAUD, SERIAL_8N1, BMS_RX_PIN, BMS_TX_PIN);
+  initCanBus();
 
   initWifiWithFallback();
   setupWeb();
@@ -689,6 +820,10 @@ void loop() {
   server.handleClient();
 
   unsigned long now = millis();
+  if (now - lastCan >= CAN_MS) {
+    lastCan = now;
+    sendSenergyCanFrames();
+  }
   if (now - lastPoll >= POLL_MS) {
     lastPoll = now;
     pollJKBMS();

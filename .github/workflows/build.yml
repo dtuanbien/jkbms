@@ -1,4 +1,4 @@
-name: Build ESP32 Firmware (.bin)
+name: Build ESP32 Firmware (.bin) concurrency:
 name: Build ESPHome Firmware
 
 on:

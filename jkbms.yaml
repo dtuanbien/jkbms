@@ -1,4 +1,189 @@
-esphome:
+esphome:esphome:
+  name: jkbms-senergy
+  friendly_name: Senergy 4kW
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino # Đổi sang arduino để biên dịch nhanh và tương thích tốt nhất
+
+# ====================================================
+# 1. CẤU HÌNH WI-FI & MẠNG DỰ PHÒNG
+# ====================================================
+wifi:
+  ssid: "TUAN BIEN"
+  password: "76767676"
+
+  ap:
+    ssid: "Senergy-4K-Fallback"
+    password: "12345678"
+
+captive_portal:
+
+# ====================================================
+# 2. CẬP NHẬT TỪ XA QUA OTA & GIAO DIỆN WEB
+# ====================================================
+ota:
+  - platform: esphome
+  - platform: web_server
+
+web_server:
+  port: 80
+
+logger:
+  level: DEBUG
+
+# ====================================================
+# 3. GIAO TIẾP MODBUS SENERGY 4KW (CHÂN GPIO 26, 27)
+# ====================================================
+uart:
+  - id: uart_inverter
+    rx_pin: GPIO26
+    tx_pin: GPIO27
+    baud_rate: 9600
+    debug:
+      direction: BOTH
+
+modbus:
+  - id: modbus_inverter
+    uart_id: uart_inverter
+    send_wait_time: 200ms
+
+modbus_controller:
+  - id: senergy_4k
+    address: 0x01
+    modbus_id: modbus_inverter
+    update_interval: 5s
+    command_throttle: 100ms
+
+# ====================================================
+# 4. ĐỌC CÔNG SUẤT THỜI GIAN THỰC (HOLDING REGISTERS)
+# ====================================================
+sensor:
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Công suất PV1"
+    register_type: holding
+    address: 0x1012
+    unit_of_measurement: "W"
+    value_type: U_DWORD
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Công suất Lưới (Grid)"
+    register_type: holding
+    address: 0x1300
+    unit_of_measurement: "W"
+    value_type: S_DWORD
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Công suất Tải (Load)"
+    register_type: holding
+    address: 0x130C
+    unit_of_measurement: "W"
+    value_type: S_DWORD
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Dung lượng Pin (SOC)"
+    register_type: holding
+    address: 0x2000
+    unit_of_measurement: "%"
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Công suất Pin"
+    register_type: holding
+    address: 0x2009
+    unit_of_measurement: "W"
+    value_type: S_DWORD
+    filters:
+      - multiply: 0.1
+
+# ====================================================
+# 5. CÀI ĐẶT CHẾ ĐỘ & GIỜ SẠC / XẢ TỪ XA
+# ====================================================
+select:
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Chế độ làm việc Senergy"
+    address: 0x2100
+    value_type: U_WORD
+    use_write_multiple: true
+    optionsmap:
+      "Tự dùng (Self-Use)": 0x0001
+      "Theo khung giờ (Time-Based)": 0x0002
+      "Dự phòng (Back-up)": 0x0003
+
+number:
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Giờ bắt đầu SẠC (0-23h)"
+    register_type: holding
+    address: 0x2102
+    value_type: U_WORD
+    use_write_multiple: true
+    min_value: 0
+    max_value: 23
+    step: 1
+    lambda: |-
+      return (uint16_t(x) >> 8) & 0xFF;
+    write_lambda: |-
+      return (uint16_t(x) << 8);
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Giờ kết thúc SẠC (0-23h)"
+    register_type: holding
+    address: 0x2103
+    value_type: U_WORD
+    use_write_multiple: true
+    min_value: 0
+    max_value: 23
+    step: 1
+    lambda: |-
+      return (uint16_t(x) >> 8) & 0xFF;
+    write_lambda: |-
+      return (uint16_t(x) << 8);
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Giờ bắt đầu XẢ (0-23h)"
+    register_type: holding
+    address: 0x2104
+    value_type: U_WORD
+    use_write_multiple: true
+    min_value: 0
+    max_value: 23
+    step: 1
+    lambda: |-
+      return (uint16_t(x) >> 8) & 0xFF;
+    write_lambda: |-
+      return (uint16_t(x) << 8);
+
+  - platform: modbus_controller
+    modbus_controller_id: senergy_4k
+    name: "Giờ kết thúc XẢ (0-23h)"
+    register_type: holding
+    address: 0x2105
+    value_type: U_WORD
+    use_write_multiple: true
+    min_value: 0
+    max_value: 23
+    step: 1
+    lambda: |-
+      return (uint16_t(x) >> 8) & 0xFF;
+    write_lambda: |-
+      return (uint16_t(x) << 8);
+
   name: senergy-4k-monitor
   friendly_name: Senergy 4kW
 

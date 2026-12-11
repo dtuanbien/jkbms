@@ -21,10 +21,13 @@ jobs:
         run: pip install esphome
 
       - name: Compile YAML to .bin
-        run: esphome compile jkbms.yaml
+        run: |
+          esphome compile jkbms.yaml
+          mkdir -p firmware_out
+          cp .esphome/build/*/.pioenvs/*/*.bin firmware_out/
 
       - name: Upload .bin artifact
         uses: actions/upload-artifact@v4
         with:
           name: esp32-firmware
-          path: .esphome/build/*/pioenvs/*/*.bin
+          path: firmware_out/*.bin

@@ -20,14 +20,13 @@ jobs:
       - name: Cai dat ESPHome ban moi nhat
         run: pip install esphome
 
-      - name: Bien dich file firmware.bin
+      - name: Bien dich file firmware
         run: esphome compile jkbms.yaml
 
       - name: Tim va gom file .bin ra thu muc goc
         run: |
           mkdir -p output_bin
-          find . -name "firmware.bin" -exec cp {} output_bin/firmware_ota.bin \;
-          find . -name "firmware.factory.bin" -exec cp {} output_bin/firmware_usb.bin \;
+          find . -path "*/pioenvs/*" -name "*.bin" -exec cp {} output_bin/ \;
           ls -la output_bin/
 
       - name: Luu tru file .bin tai ve
@@ -36,4 +35,3 @@ jobs:
           name: esp32-firmware
           path: output_bin/*.bin
           if-no-files-found: error
-

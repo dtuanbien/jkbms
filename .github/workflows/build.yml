@@ -12,10 +12,16 @@ jobs:
       - name: Tai ma nguon
         uses: actions/checkout@v4
 
-      - name: Bien dich file .bin bang ESPHome
-        uses: esphome/build-action@v4
+      - name: Cai dat Python
+        uses: actions/setup-python@v5
         with:
-          yaml_file: jkbms.yaml
+          python-version: '3.12'
+
+      - name: Cai dat ESPHome ban moi nhat
+        run: pip install esphome
+
+      - name: Bien dich file firmware.bin
+        run: esphome compile jkbms.yaml
 
       - name: Luu tru file .bin tai ve
         uses: actions/upload-artifact@v4

@@ -26,8 +26,8 @@ jobs:
       - name: Tim va gom file .bin ra thu muc goc
         run: |
           mkdir -p output_bin
-          find . -path "*/pioenvs/*" -name "*.bin" -exec cp {} output_bin/ \;
-          ls -la output_bin/
+          find . -name "firmware*.bin" -exec cp {} output_bin/ \;
+          ls -lh output_bin/
 
       - name: Luu tru file .bin tai ve
         uses: actions/upload-artifact@v4

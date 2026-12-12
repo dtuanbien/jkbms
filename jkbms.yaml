@@ -1,169 +1,115 @@
 esphome:
   name: jkbms-senergy
-  friendly_name: Senergy 4kW
+  friendly_name: Quan Ly Senergy 4kW
 
 esp32:
   board: esp32dev
   framework:
     type: arduino
 
-wifi:
-  ssid: "TUAN BIEN"
-  password: "76767676"
-  ap:
-    ssid: "Senergy-4K-Fallback"
-    password: "12345678"
+logger:
+  level: INFO
 
-captive_portal:
+web_server:
+  port: 80
+  version: 3
+  local: true
 
 ota:
   - platform: esphome
   - platform: web_server
 
-web_server:
-  port: 80
+wifi:
+  ssid: "TUAN BIEN"
+  password: "76767676"
+  ap:
+    ssid: "Senergy-Config-AP"
+    password: "12345678"
 
-logger:
-  level: DEBUG
+captive_portal:
 
-uart:
-  - id: uart_inverter
-    rx_pin: GPIO26
-    tx_pin: GPIO27
-    baud_rate: 9600
-    debug:
-      direction: BOTH
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
 
-modbus:
-  - id: modbus_inverter
-    uart_id: uart_inverter
-    send_wait_time: 200ms
+ble_client:
+  - mac_address: "1C:C3:AB:2D:0A:92"
+    id: senergy_ble
+    on_connect:
+      then:
+        - logger.log: ">>> DA KET NOI THANH CONG VOI BIEN TAN SENERGY!"
+        - text_sensor.template.publish:
+            id: ble_status
+            state: "Da ket noi Senergy (Online)"
+    on_disconnect:
+      then:
+        - logger.log: ">>> MAT KET NOI BLE VOI BIEN TAN SENERGY!"
+        - text_sensor.template.publish:
+            id: ble_status
+            state: "Mat ket noi (Offline)"
 
-modbus_controller:
-  - id: senergy_4k
-    address: 0x01
-    modbus_id: modbus_inverter
-    update_interval: 5s
-    command_throttle: 100ms
+text_sensor:
+  - platform: template
+    id: ble_status
+    name: "1. Trang thai ket noi Senergy"
+    icon: "mdi:bluetooth-connect"
+    update_interval: never
+
+  - platform: template
+    id: raw_hex_response
+    name: "2. Du lieu HEX bien tan tra ve"
+    icon: "mdi:code-brackets"
+    update_interval: never
 
 sensor:
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Cong suat PV1"
-    register_type: holding
-    address: 0x1012
-    unit_of_measurement: "W"
-    value_type: U_DWORD
-    filters:
-      - multiply: 0.1
-
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Cong suat Luoi"
-    register_type: holding
-    address: 0x1300
-    unit_of_measurement: "W"
-    value_type: S_DWORD
-    filters:
-      - multiply: 0.1
-
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Cong suat Tai"
-    register_type: holding
-    address: 0x130C
-    unit_of_measurement: "W"
-    value_type: S_DWORD
-    filters:
-      - multiply: 0.1
-
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Dung luong Pin"
-    register_type: holding
-    address: 0x2000
-    unit_of_measurement: "%"
-    value_type: U_WORD
-
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Cong suat Pin"
-    register_type: holding
-    address: 0x2009
-    unit_of_measurement: "W"
-    value_type: S_DWORD
-    filters:
-      - multiply: 0.1
-
-select:
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Che do lam viec"
-    address: 0x2100
-    value_type: U_WORD
-    use_write_multiple: true
-    optionsmap:
-      "Tu dung": 0x0001
-      "Theo khung gio": 0x0002
-      "Du phong": 0x0003
-
-number:
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Gio bat dau SAC"
-    register_type: holding
-    address: 0x2102
-    value_type: U_WORD
-    use_write_multiple: true
-    min_value: 0
-    max_value: 23
-    step: 1
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: senergy_ble
+    name: "3. So Byte nhan duoc"
+    service_uuid: "FF10"
+    characteristic_uuid: "FF12"
+    notify: true
     lambda: |-
-      return (uint16_t(x) >> 8) & 0xFF;
-    write_lambda: |-
-      return (uint16_t(x) << 8);
+      std::string hex_str = "";
+      char buf[4];
+      for (uint8_t b : x) {
+        sprintf(buf, "%02X ", b);
+        hex_str += buf;
+      }
+      ESP_LOGI("SENERGY_RX", "Nhan (%d bytes): %s", x.size(), hex_str.c_str());
+      id(raw_hex_response).publish_state(hex_str);
+      return x.size();
 
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Gio ket thuc SAC"
-    register_type: holding
-    address: 0x2103
-    value_type: U_WORD
-    use_write_multiple: true
-    min_value: 0
-    max_value: 23
-    step: 1
-    lambda: |-
-      return (uint16_t(x) >> 8) & 0xFF;
-    write_lambda: |-
-      return (uint16_t(x) << 8);
+button:
+  - platform: template
+    name: "Test 1: Hoi Modbus RTU (Reg 0x0000)"
+    icon: "mdi:send"
+    on_press:
+      - ble_client.ble_write:
+          id: senergy_ble
+          service_uuid: "FF10"
+          characteristic_uuid: "FF11"
+          value: [0x01, 0x03, 0x00, 0x00, 0x00, 0x20, 0x44, 0x12]
 
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Gio bat dau XA"
-    register_type: holding
-    address: 0x2104
-    value_type: U_WORD
-    use_write_multiple: true
-    min_value: 0
-    max_value: 23
-    step: 1
-    lambda: |-
-      return (uint16_t(x) >> 8) & 0xFF;
-    write_lambda: |-
-      return (uint16_t(x) << 8);
+  - platform: template
+    name: "Test 2: Hoi Modbus Senergy (Reg 0x1000)"
+    icon: "mdi:send"
+    on_press:
+      - ble_client.ble_write:
+          id: senergy_ble
+          service_uuid: "FF10"
+          characteristic_uuid: "FF11"
+          value: [0x01, 0x03, 0x10, 0x00, 0x00, 0x20, 0x41, 0x12]
 
-  - platform: modbus_controller
-    modbus_controller_id: senergy_4k
-    name: "Gio ket thuc XA"
-    register_type: holding
-    address: 0x2105
-    value_type: U_WORD
-    use_write_multiple: true
-    min_value: 0
-    max_value: 23
-    step: 1
-    lambda: |-
-      return (uint16_t(x) >> 8) & 0xFF;
-    write_lambda: |-
-      return (uint16_t(x) << 8);
+  - platform: template
+    name: "Test 3: Hoi Function 04 (Reg 0x0000)"
+    icon: "mdi:send"
+    on_press:
+      - ble_client.ble_write:
+          id: senergy_ble
+          service_uuid: "FF10"
+          characteristic_uuid: "FF11"
+          value: [0x01, 0x04, 0x00, 0x00, 0x00, 0x20, 0xF1, 0xD2]
+
+  - platform: restart
+    name: "Khoi dong lai ESP32"

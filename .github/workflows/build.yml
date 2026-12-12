@@ -1,127 +1,24 @@
-esphome:
-  name: jkbms-senergy
-  friendly_name: Quan Ly Senergy 4kW
+name: Build ESPHome Firmware
 
-esp32:
-  board: esp32dev
-  framework:
-    type: esp-idf
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
-# Bật Log để xem dữ liệu thô biến tần Senergy gửi về ngay trên trình duyệt Web
-logger:
-  level: INFO
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
 
-# Giao diện Web nội bộ & hỗ trợ nạp code từ xa (OTA)
-web_server:
-  port: 80
-  version: 3
-  local: true
+      - name: Bien dich file .bin bang ESPHome
+        uses: esphome/build-action@v4
+        with:
+          yaml_file: jkbms.yaml
 
-ota:
-  - platform: esphome
-  - platform: web_server
-
-# Cấu hình Wi-Fi chính & điểm phát dự phòng khi lỗi mạng
-wifi:
-  ssid: "TUAN BIEN"
-  password: "76767676"
-  ap:
-    ssid: "Senergy-Config-AP"
-    password: "12345678"
-
-captive_portal:
-
-# ==============================================================================
-# KẾT NỐI BLUETOOTH (BLE) TỚI BIẾN TẦN SENERGY (BLE0414PH)
-# ==============================================================================
-esp32_ble_tracker:
-  scan_parameters:
-    active: true
-
-ble_client:
-  - mac_address: "1C:C3:AB:2D:0A:92"
-    id: senergy_ble
-    on_connect:
-      then:
-        - logger.log: ">>> DA KET NOI THANH CONG VOI BIEN TAN SENERGY!"
-        - text_sensor.template.publish:
-            id: ble_status
-            state: "Da ket noi Senergy (Online)"
-    on_disconnect:
-      then:
-        - logger.log: ">>> MAT KET NOI BLE VOI BIEN TAN SENERGY!"
-        - text_sensor.template.publish:
-            id: ble_status
-            state: "Mat ket noi (Offline)"
-
-# Hiển thị trạng thái kết nối & chuỗi dữ liệu phản hồi ngay trên giao diện Web
-text_sensor:
-  - platform: template
-    id: ble_status
-    name: "1. Trang thai ket noi Senergy"
-    icon: "mdi:bluetooth-connect"
-    update_interval: never
-
-  - platform: template
-    id: raw_hex_response
-    name: "2. Du lieu HEX bien tan tra ve"
-    icon: "mdi:code-brackets"
-    update_interval: never
-
-# Lắng nghe dữ liệu biến tần bắn về qua UUID 0xFF12
-sensor:
-  - platform: ble_client
-    type: characteristic
-    ble_client_id: senergy_ble
-    name: "3. So Byte nhan duoc"
-    service_uuid: "FF10"
-    characteristic_uuid: "FF12"
-    notify: true
-    lambda: |-
-      std::string hex_str = "";
-      char buf[4];
-      for (uint8_t b : x) {
-        sprintf(buf, "%02X ", b);
-        hex_str += buf;
-      }
-      ESP_LOGI("SENERGY_RX", "Nhan (%d bytes): %s", x.size(), hex_str.c_str());
-      id(raw_hex_response).publish_state(hex_str);
-      return x.size();
-
-# Các nút bấm trên Web để thử các chuẩn lệnh hỏi của biến tần Senergy
-button:
-  # Lệnh 1: Hỏi theo chuẩn Modbus RTU chuẩn (Slave 1, Function 03, Reg 0x0000 -> 0x0020)
-  - platform: template
-    name: "Test 1: Hoi Modbus RTU (Reg 0x0000)"
-    icon: "mdi:send"
-    on_press:
-      - ble_client.ble_write:
-          id: senergy_ble
-          service_uuid: "FF10"
-          characteristic_uuid: "FF11"
-          value: [0x01, 0x03, 0x00, 0x00, 0x00, 0x20, 0x44, 0x12]
-
-  # Lệnh 2: Hỏi vùng thanh ghi dữ liệu hoạt động Senergy (Slave 1, Function 03, Reg 0x1000 -> 0x1020)
-  - platform: template
-    name: "Test 2: Hoi Modbus Senergy (Reg 0x1000)"
-    icon: "mdi:send"
-    on_press:
-      - ble_client.ble_write:
-          id: senergy_ble
-          service_uuid: "FF10"
-          characteristic_uuid: "FF11"
-          value: [0x01, 0x03, 0x10, 0x00, 0x00, 0x20, 0x41, 0x12]
-
-  # Lệnh 3: Hỏi bằng Function 04 (Input Registers - một số đời Senergy dùng 04 để đọc thông số)
-  - platform: template
-    name: "Test 3: Hoi Function 04 (Reg 0x0000)"
-    icon: "mdi:send"
-    on_press:
-      - ble_client.ble_write:
-          id: senergy_ble
-          service_uuid: "FF10"
-          characteristic_uuid: "FF11"
-          value: [0x01, 0x04, 0x00, 0x00, 0x00, 0x20, 0xF1, 0xD2]
-
-  - platform: restart
-    name: "Khoi dong lai ESP32"
+      - name: Luu tru file .bin tai ve
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-firmware
+          path: .esphome/build/*/pioenvs/*/firmware.bin
